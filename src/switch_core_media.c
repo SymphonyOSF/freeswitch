@@ -2433,9 +2433,9 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_read_frame(switch_core_session
 					is_vbr = engine->read_impl.encoded_bytes_per_packet?0:1;
 
 					engine->check_frames++;
-					/* CBR */
+					/* CBR */ // C9 always check for timing change
 					if ((smh->media_flags[SCMF_AUTOFIX_TIMING] && (engine->read_frame.datalen % 10) == 0) 
-							&& (engine->check_frames < MAX_CODEC_CHECK_FRAMES) && !is_vbr) {
+							/*&& (engine->check_frames < MAX_CODEC_CHECK_FRAMES)*/ && !is_vbr) {
 						engine->check_frames++;
 						
 						if (engine->last_ts && engine->read_frame.datalen != engine->read_impl.encoded_bytes_per_packet) {
@@ -6116,6 +6116,11 @@ SWITCH_DECLARE(void) switch_core_media_parse_media_flags(switch_core_session_t *
 			switch_media_handle_clear_media_flag(smh, SCMF_AUTOFIX_TIMING);
 		}
 	}
+
+	// C9 for 3rd party trading systems packet rate can change mid call (turret system p2p to barge scenario example) with no re-invite from 3rdparty and we must detect and support it
+	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "C9 media core forcing rtp_media_autofix_timing flag to true\n");
+	switch_media_handle_set_media_flag(smh, SCMF_AUTOFIX_TIMING);
+    
 }
 
 //?

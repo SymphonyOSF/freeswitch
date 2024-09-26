@@ -1360,9 +1360,10 @@ static switch_status_t sofia_receive_message(switch_core_session_t *session, swi
 				sofia_glue_execute_sql_now(tech_pvt->profile, &sql, SWITCH_TRUE);
 			}
 
-			if (sofia_test_media_flag(tech_pvt->profile, SCMF_AUTOFIX_TIMING)) {
+			// C9 always enable autofix
+			//if (sofia_test_media_flag(tech_pvt->profile, SCMF_AUTOFIX_TIMING)) {
 				switch_core_media_reset_autofix(tech_pvt->session, SWITCH_MEDIA_TYPE_AUDIO);
-			}
+			//}
 		}
 		break;
 	default:
