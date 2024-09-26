@@ -21,17 +21,23 @@
 #pragma warning(disable: 4706)
 #endif
 
-#define WS_BLOCK 1
+#define WS_BLOCK 10000	/* ms, blocks read operation for 10 seconds */
+#define WS_SOFT_BLOCK 1000 /* ms, blocks read operation for 1 second */
 #define WS_NOBLOCK 0
+
+#define WS_INIT_SANITY 5000
+#define WS_WRITE_SANITY 200
 
 #define SHA1_HASH_SIZE 20
 static struct ws_globals_s ws_globals;
+ssize_t ws_global_payload_size_max = 0;
 
 #ifndef WSS_STANDALONE
 
 void init_ssl(void)
 {
 	//	SSL_library_init();
+	SSL_load_error_strings();
 }
 void deinit_ssl(void)
 {
@@ -39,7 +45,7 @@ void deinit_ssl(void)
 }
 
 #else
-static unsigned long pthreads_thread_id(void);
+static void pthreads_thread_id(CRYPTO_THREADID *id);
 static void pthreads_locking_callback(int mode, int type, const char *file, int line);
 
 static pthread_mutex_t *lock_cs;
@@ -59,7 +65,7 @@ static void thread_setup(void)
 		pthread_mutex_init(&(lock_cs[i]), NULL);
 	}
 
-	CRYPTO_set_id_callback(pthreads_thread_id);
+	CRYPTO_THREADID_set_callback(pthreads_thread_id);
 	CRYPTO_set_locking_callback(pthreads_locking_callback);
 }
 
@@ -90,9 +96,9 @@ static void pthreads_locking_callback(int mode, int type, const char *file, int 
 
 
 
-static unsigned long pthreads_thread_id(void)
+static void pthreads_thread_id(CRYPTO_THREADID *id)
 {
-	return (unsigned long) pthread_self();
+	CRYPTO_THREADID_set_numeric(id, (unsigned long)pthread_self());
 }
 
 
@@ -147,7 +153,7 @@ static int cheezy_get_var(char *data, char *name, char *buf, size_t buflen)
    */
 
   do {
-    if(!strncmp(p,name,strlen(name)) && *(p+strlen(name))==':') break;
+    if(!strncasecmp(p,name,strlen(name)) && *(p+strlen(name))==':') break;
   } while((p = (strstr(p,"\n")+1))!=(char *)1);
 
 
@@ -251,10 +257,10 @@ int ws_handshake(wsh_t *wsh)
 	char version[5] = "";
 	char proto[256] = "";
 	char proto_buf[384] = "";
-	char input[256] = "";
+	char input[512] = "";
 	unsigned char output[SHA1_HASH_SIZE] = "";
 	char b64[256] = "";
-	char respond[512] = "";
+	char respond[1024] = "";
 	ssize_t bytes;
 	char *p, *e = 0;
 
@@ -262,7 +268,7 @@ int ws_handshake(wsh_t *wsh)
 		return -3;
 	}
 
-	while((bytes = ws_raw_read(wsh, wsh->buffer + wsh->datalen, wsh->buflen - wsh->datalen, WS_BLOCK)) > 0) {
+	while((bytes = ws_raw_read(wsh, wsh->buffer + wsh->datalen, wsh->buflen - wsh->datalen, WS_NOBLOCK)) > 0) {
 		wsh->datalen += bytes;
 		if (strstr(wsh->buffer, "\r\n\r\n") || strstr(wsh->buffer, "\n\n")) {
 			break;
@@ -287,6 +293,9 @@ int ws_handshake(wsh_t *wsh)
 	}
 
 	wsh->uri = malloc((e-p) + 1);
+
+	if (!wsh->uri) goto err;
+
 	strncpy(wsh->uri, p, e-p);
 	*(wsh->uri + (e-p)) = '\0';
 
@@ -336,6 +345,10 @@ int ws_handshake(wsh_t *wsh)
 			ws_raw_write(wsh, respond, strlen(respond));
 		}
 
+		if (bytes == -2) {
+			return 0;
+		}
+
 		ws_close(wsh, WS_NONE);
 	}
 
@@ -343,22 +356,28 @@ int ws_handshake(wsh_t *wsh)
 
 }
 
+#define SSL_IO_ERROR(err) (err == SSL_ERROR_SYSCALL || err == SSL_ERROR_SSL)
+#define SSL_WANT_READ_WRITE(err) (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+int wss_error(wsh_t *wsh, int ssl_err, char const *who);
+
 ssize_t ws_raw_read(wsh_t *wsh, void *data, size_t bytes, int block)
 {
 	ssize_t r;
-	int err = 0;
+	int ssl_err = 0;
+	int block_n = block / 10;
 
 	wsh->x++;
 	if (wsh->x > 250) ms_sleep(1);
 
 	if (wsh->ssl) {
 		do {
+			//ERR_clear_error();
 			r = SSL_read(wsh->ssl, data, bytes);
 
-			if (r == -1) {
-				err = SSL_get_error(wsh->ssl, r);
+			if (r <= 0) {
+				ssl_err = SSL_get_error(wsh->ssl, r);
 
-				if (err == SSL_ERROR_WANT_READ) {
+				if (SSL_WANT_READ_WRITE(ssl_err)) {
 					if (!block) {
 						r = -2;
 						goto end;
@@ -366,12 +385,17 @@ ssize_t ws_raw_read(wsh_t *wsh, void *data, size_t bytes, int block)
 					wsh->x++;
 					ms_sleep(10);
 				} else {
+					wss_error(wsh, ssl_err, "ws_raw_read: SSL_read");
+					if (SSL_IO_ERROR(ssl_err)) {
+						wsh->ssl_io_error = 1;
+					}
+
 					r = -1;
 					goto end;
 				}
 			}
 
-		} while (r == -1 && err == SSL_ERROR_WANT_READ && wsh->x < 1000);
+		} while (r < 0 && SSL_WANT_READ_WRITE(ssl_err) && wsh->x < block_n);
 
 		goto end;
 	}
@@ -391,11 +415,11 @@ ssize_t ws_raw_read(wsh_t *wsh, void *data, size_t bytes, int block)
 				ms_sleep(10);
 			}
 		}
-	} while (r == -1 && xp_is_blocking(xp_errno()) && wsh->x < 1000);
+	} while (r == -1 && xp_is_blocking(xp_errno()) && wsh->x < block_n);
 
  end:
 
-	if (wsh->x >= 10000 || (block && wsh->x >= 1000)) {
+	if (wsh->x >= 10000 || (block && wsh->x >= block_n)) {
 		r = -1;
 	}
 
@@ -410,39 +434,144 @@ ssize_t ws_raw_read(wsh_t *wsh, void *data, size_t bytes, int block)
 	return r;
 }
 
+/** Log WSS error(s).
+ *
+ * Log the WSS error specified by the error code @a e and all the errors in
+ * the queue. The error code @a e implies no error, and it is not logged.
+ */
+void wss_log_errors(unsigned level, char const *s, unsigned long e)
+{
+	if (e == 0)
+		e = ERR_get_error();
+
+	if (!tport_log->log_init)
+		su_log_init(tport_log);
+
+	if (s == NULL) s = "tls";
+
+	for (; e != 0; e = ERR_get_error()) {
+		if (level <= tport_log->log_level) {
+			const char *error = ERR_lib_error_string(e);
+			const char *func = ERR_func_error_string(e);
+			const char *reason = ERR_reason_error_string(e);
+
+			su_llog(tport_log, level, "%s: %08lx:%s:%s:%s\n",
+				s, e, error, func, reason);
+		}
+	}
+}
+
+int wss_error(wsh_t *wsh, int ssl_err, char const *who)
+{
+	switch (ssl_err) {
+	case SSL_ERROR_ZERO_RETURN:
+		return 0;
+
+	case SSL_ERROR_SYSCALL:
+		ERR_clear_error();
+		if (SSL_get_shutdown(wsh->ssl) & SSL_RECEIVED_SHUTDOWN)
+			return 0;			/* EOS */
+		if (errno == 0)
+			return 0;			/* EOS */
+
+		errno = EIO;
+		return -1;
+
+	default:
+		wss_log_errors(1, who, ssl_err);
+		errno = EIO;
+		return -1;
+	}
+}
+
+/*
+ * Blocking read until bytes have been received, failure, or too many retries.
+ */
+static ssize_t ws_raw_read_blocking(wsh_t *wsh, char *data, size_t max_bytes, int max_retries)
+{
+	ssize_t total_bytes_read = 0;
+	while (total_bytes_read < max_bytes && max_retries-- > 0) {
+		ssize_t bytes_read = ws_raw_read(wsh, data + total_bytes_read, max_bytes - total_bytes_read, WS_BLOCK);
+		if (bytes_read < 0) {
+			break;
+		}
+		total_bytes_read += bytes_read;
+	}
+	return total_bytes_read;
+}
+
 ssize_t ws_raw_write(wsh_t *wsh, void *data, size_t bytes)
 {
 	ssize_t r;
-	int sanity = 2000;
+	int sanity = WS_WRITE_SANITY;
 	int ssl_err = 0;
 	size_t wrote = 0;
 
+	if (wsh == NULL || data == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
 	if (wsh->ssl) {
 		do {
-			r = SSL_write(wsh->ssl, (void *)((unsigned char *)data + wrote), bytes - wrote);
+			void *buf = (void *)((unsigned char *)data + wrote);
+			int size = bytes - wrote;
 
+			//ERR_clear_error();
+			r = SSL_write(wsh->ssl, buf, size);
+
+			if (r == 0) {
+				ssl_err = SSL_get_error(wsh->ssl, r);
+				if (SSL_IO_ERROR(ssl_err)) {
+					wsh->ssl_io_error = 1;
+				}
+
+				ssl_err = -42;
+				break;
+			}
+			
 			if (r > 0) {
 				wrote += r;
 			}
 
-			if (sanity < 2000) {
-				ms_sleep(1);
+			if (sanity < WS_WRITE_SANITY) {
+				int ms = 1;
+
+				if (wsh->block) {
+					if (sanity < WS_WRITE_SANITY / 2) {
+						ms = 25;
+					} else if (sanity < WS_WRITE_SANITY * 3 / 4) {
+						ms = 50;
+					}
+				}
+
+				ms_sleep(ms);
 			}
 
-			if (r == -1) {
-				if ((ssl_err = SSL_get_error(wsh->ssl, r)) != SSL_ERROR_WANT_WRITE) {
+			if (r < 0) {
+				ssl_err = SSL_get_error(wsh->ssl, r);
+
+				if (!SSL_WANT_READ_WRITE(ssl_err)) {
+					if (SSL_IO_ERROR(ssl_err)) {
+						wsh->ssl_io_error = 1;
+					}
+
+					ssl_err = wss_error(wsh, ssl_err, "ws_raw_write: SSL_write");
 					break;
 				}
+
 				ssl_err = 0;
 			}
 
-		} while (--sanity > 0 && wsh->block && wrote < bytes);
+		} while (--sanity > 0 && wrote < bytes);
 
+		if (!sanity) ssl_err = -56;
+		
 		if (ssl_err) {
-			r = ssl_err * -1;
+			r = ssl_err;
 		}
 
-		return r;
+		return r < 0 ? r : wrote;
 	}
 
 	do {
@@ -452,8 +581,17 @@ ssize_t ws_raw_write(wsh_t *wsh, void *data, size_t bytes)
 			wrote += r;
 		}
 
-		if (sanity < 2000) {
-			ms_sleep(1);
+		if (sanity < WS_WRITE_SANITY) {
+			int ms = 1;
+
+			if (wsh->block) {
+				if (sanity < WS_WRITE_SANITY / 2) {
+					ms = 25;
+				} else if (sanity < WS_WRITE_SANITY * 3 / 4) {
+					ms = 50;
+				}
+			}
+			ms_sleep(ms);
 		}
 
 		if (r == -1) {
@@ -462,13 +600,13 @@ ssize_t ws_raw_write(wsh_t *wsh, void *data, size_t bytes)
 			}
 		}
 
-	} while (--sanity > 0 && wsh->block && wrote < bytes);
+	} while (--sanity > 0 && wrote < bytes);
 
 	//if (r<0) {
 		//printf("wRITE FAIL: %s\n", strerror(errno));
 	//}
 
-	return r;
+	return r < 0 ? r : wrote;
 }
 
 #ifdef _MSC_VER
@@ -484,34 +622,12 @@ static int setup_socket(ws_socket_t sock)
 
 }
 
-static int restore_socket(ws_socket_t sock)
-{
-	unsigned long v = 0;
-
-	if (ioctlsocket(sock, FIONBIO, &v) == SOCKET_ERROR) {
-		return -1;
-	}
-
-	return 0;
-
-}
-
 #else
 
 static int setup_socket(ws_socket_t sock)
 {
 	int flags = fcntl(sock, F_GETFL, 0);
 	return fcntl(sock, F_SETFL, flags | O_NONBLOCK);
-}
-
-static int restore_socket(ws_socket_t sock)
-{
-	int flags = fcntl(sock, F_GETFL, 0);
-
-	flags &= ~O_NONBLOCK;
-
-	return fcntl(sock, F_SETFL, flags);
-
 }
 
 #endif
@@ -551,7 +667,9 @@ int establish_logical_layer(wsh_t *wsh)
 			}
 
 			if (code < 0) {
-				if (code == -1 && SSL_get_error(wsh->ssl, code) != SSL_ERROR_WANT_READ) {
+				int ssl_err = SSL_get_error(wsh->ssl, code);
+				if (!SSL_WANT_READ_WRITE(ssl_err)) {
+					wss_error(wsh, ssl_err, "establish_logical_layer: SSL_accept");
 					return -1;
 				}
 			}
@@ -595,14 +713,19 @@ int establish_logical_layer(wsh_t *wsh)
 	return 0;
 }
 
+void ws_set_global_payload_size_max(ssize_t bytes)
+{
+	ws_global_payload_size_max = bytes;
+}
 
 int ws_init(wsh_t *wsh, ws_socket_t sock, SSL_CTX *ssl_ctx, int close_sock, int block, int stay_open)
 {
 	memset(wsh, 0, sizeof(*wsh));
 
+	wsh->payload_size_max = ws_global_payload_size_max;
 	wsh->sock = sock;
 	wsh->block = block;
-	wsh->sanity = 5000;
+	wsh->sanity = WS_INIT_SANITY;
 	wsh->ssl_ctx = ssl_ctx;
 	wsh->stay_open = stay_open;
 
@@ -661,16 +784,6 @@ void ws_destroy(wsh_t *wsh)
 		wsh->write_buffer_len = 0;
 	}
 
-	if (wsh->ssl) {
-		int code;
-		do {
-			code = SSL_shutdown(wsh->ssl);
-		} while (code == -1 && SSL_get_error(wsh->ssl, code) == SSL_ERROR_WANT_READ);
-
-		SSL_free(wsh->ssl);
-		wsh->ssl = NULL;
-	}
-
 	if (wsh->buffer) free(wsh->buffer);
 	if (wsh->bbuffer) free(wsh->bbuffer);
 
@@ -701,7 +814,66 @@ ssize_t ws_close(wsh_t *wsh, int16_t reason)
 		ws_raw_write(wsh, fr, 4);
 	}
 
-	restore_socket(wsh->sock);
+	if (wsh->ssl) {
+		int code = 0, rcode = 0;
+		int ssl_error = 0;
+		int n = 0, block_n = WS_SOFT_BLOCK / 10;
+
+		/* SSL layer was never established or underlying IO error occured */
+		if (!wsh->secure_established || wsh->ssl_io_error) {
+			goto ssl_finish_it;
+		}
+
+		/* connection has been already closed */
+		if (SSL_get_shutdown(wsh->ssl) & SSL_SENT_SHUTDOWN) {
+				goto ssl_finish_it;
+		}
+
+		/* peer closes the connection */
+		if (SSL_get_shutdown(wsh->ssl) & SSL_RECEIVED_SHUTDOWN) {
+			SSL_shutdown(wsh->ssl);
+			goto ssl_finish_it;
+		}
+
+		/* us closes the connection. We do bidirection shutdown handshake */
+		for(;;) {
+			code = SSL_shutdown(wsh->ssl);
+			ssl_error = SSL_get_error(wsh->ssl, code);
+			if (code <= 0 && ssl_error == SSL_ERROR_WANT_READ) {
+				/* need to make sure there are no more data to read */
+				for(;;) {
+					if ((rcode = SSL_read(wsh->ssl, wsh->buffer, 9)) <= 0) {
+						ssl_error = SSL_get_error(wsh->ssl, rcode);
+						if (ssl_error == SSL_ERROR_ZERO_RETURN) {
+							break;
+						} else if (SSL_IO_ERROR(ssl_error)) {
+							goto ssl_finish_it;
+						} else if (ssl_error == SSL_ERROR_WANT_READ) {
+							if (++n == block_n) {
+								goto ssl_finish_it;
+							}
+
+							ms_sleep(10);
+						} else {
+							goto ssl_finish_it;
+						}
+					}
+				}
+			} else if (code == 0 || (code < 0 && ssl_error == SSL_ERROR_WANT_WRITE)) {
+				if (++n == block_n) {
+					goto ssl_finish_it;
+				}
+
+				ms_sleep(10);
+			} else { /* code != 0 */
+				goto ssl_finish_it;
+			}
+		}
+
+ssl_finish_it:
+		SSL_free(wsh->ssl);
+		wsh->ssl = NULL;
+	}
 
 	if (wsh->close_sock && wsh->sock != ws_sock_invalid) {
 #ifndef WIN32
@@ -808,9 +980,12 @@ ssize_t ws_read_frame(wsh_t *wsh, ws_opcode_t *oc, uint8_t **data)
 				need += 4;
 
 				if (need > wsh->datalen) {
-					/* too small - protocol err */
-					*oc = WSOC_CLOSE;
-					return ws_close(wsh, WS_NONE);
+					ssize_t bytes = ws_raw_read_blocking(wsh, wsh->buffer + wsh->datalen, need - wsh->datalen, 10);
+					if (bytes < 0 || (wsh->datalen += bytes) < need) {
+						/* too small - protocol err */
+						*oc = WSOC_CLOSE;
+						return ws_close(wsh, WS_NONE);
+					}
 				}
 			}
 
@@ -819,25 +994,16 @@ ssize_t ws_read_frame(wsh_t *wsh, ws_opcode_t *oc, uint8_t **data)
 
 			if (wsh->plen == 127) {
 				uint64_t *u64;
-				int more = 0;
 
 				need += 8;
 
 				if (need > wsh->datalen) {
-					/* too small - protocol err */
-					//*oc = WSOC_CLOSE;
-					//return ws_close(wsh, WS_PROTO_ERR);
-
-					more = ws_raw_read(wsh, wsh->buffer + wsh->datalen, need - wsh->datalen, WS_BLOCK);
-
-					if (more < 0 || more < need - wsh->datalen) {
+					ssize_t bytes = ws_raw_read_blocking(wsh, wsh->buffer + wsh->datalen, need - wsh->datalen, 10);
+					if (bytes < 0 || (wsh->datalen += bytes) < need) {
+						/* too small - protocol err */
 						*oc = WSOC_CLOSE;
 						return ws_close(wsh, WS_NONE);
-					} else {
-						wsh->datalen += more;
 					}
-
-
 				}
 
 				u64 = (uint64_t *) wsh->payload;
@@ -849,9 +1015,12 @@ ssize_t ws_read_frame(wsh_t *wsh, ws_opcode_t *oc, uint8_t **data)
 				need += 2;
 
 				if (need > wsh->datalen) {
-					/* too small - protocol err */
-					*oc = WSOC_CLOSE;
-					return ws_close(wsh, WS_NONE);
+					ssize_t bytes = ws_raw_read_blocking(wsh, wsh->buffer + wsh->datalen, need - wsh->datalen, 10);
+					if (bytes < 0 || (wsh->datalen += bytes) < need) {
+						/* too small - protocol err */
+						*oc = WSOC_CLOSE;
+						return ws_close(wsh, WS_NONE);
+					}
 				}
 
 				u16 = (uint16_t *) wsh->payload;
@@ -878,6 +1047,12 @@ ssize_t ws_read_frame(wsh_t *wsh, ws_opcode_t *oc, uint8_t **data)
 				void *tmp;
 
 				wsh->bbuflen = need + blen + wsh->rplen;
+
+				if (wsh->payload_size_max && wsh->bbuflen > wsh->payload_size_max) {
+					/* size limit */
+					*oc = WSOC_CLOSE;
+					return ws_close(wsh, WS_NONE);
+				}
 
 				if ((tmp = realloc(wsh->bbuffer, wsh->bbuflen))) {
 					wsh->bbuffer = tmp;
@@ -956,6 +1131,7 @@ ssize_t ws_write_frame(wsh_t *wsh, ws_opcode_t oc, void *data, size_t bytes)
 	ssize_t raw_ret = 0;
 
 	if (wsh->down) {
+		errno = EIO;
 		return -1;
 	}
 
@@ -1001,7 +1177,7 @@ ssize_t ws_write_frame(wsh_t *wsh, ws_opcode_t oc, void *data, size_t bytes)
 
 	raw_ret = ws_raw_write(wsh, bp, (hlen + bytes));
 
-	if (raw_ret != (ssize_t) (hlen + bytes)) {
+	if (raw_ret <= 0 || raw_ret != (ssize_t) (hlen + bytes)) {
 		return raw_ret;
 	}
 
