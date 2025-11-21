@@ -8596,6 +8596,9 @@ SWITCH_DECLARE(int) switch_rtp_write_frame(switch_rtp_t *rtp_session, switch_fra
 		data = frame->data;
 		len = frame->datalen;
 		ts = rtp_session->flags[SWITCH_RTP_FLAG_RAW_WRITE] ? (uint32_t) frame->timestamp : 0;
+		// C9 freeswitch path to fix outbound rtp timetamp invalid values during inout loss or jitter
+		// https://github.com/fusionpbx/freeswitch/commit/2800f056640b3e2181ca694d790389c8fc8a0820
+		if (!ts) ts = rtp_session->last_write_ts + rtp_session->samples_per_interval;
 	}
 
 	/*
