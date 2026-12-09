@@ -153,6 +153,12 @@ typedef enum {
 	SOFIA_CONFIG_RESPAWN
 } sofia_config_t;
 
+typedef enum {
+	SOFIA_PROFILE_SETTLED = 0,
+	SOFIA_PROFILE_STARTING,
+	SOFIA_PROFILE_STOPPING
+} sofia_profile_transition_t;
+
 typedef struct sofia_dispatch_event_s {
 	nua_saved_event_t event[1];
 	nua_handle_t *nh;
@@ -297,6 +303,7 @@ typedef enum {
 	PFLAG_PROXY_INFO,
 	PFLAG_PROXY_MESSAGE,
 	PFLAG_UPDATE_REFRESHER,
+	PFLAG_STARTING,
 
 	/* No new flags below this line */
 	PFLAG_MAX
@@ -1055,6 +1062,7 @@ void sofia_glue_release_profile__(const char *file, const char *func, int line, 
 
 sofia_profile_t *sofia_glue_find_profile__(const char *file, const char *func, int line, const char *key);
 #define sofia_glue_find_profile(x) sofia_glue_find_profile__(__FILE__, __SWITCH_FUNC__, __LINE__,  x)
+sofia_profile_transition_t sofia_glue_profile_transition(const char *key);
 
 #define sofia_glue_profile_rdlock(x) sofia_glue_profile_rdlock__(__FILE__, __SWITCH_FUNC__, __LINE__, x)
 switch_status_t sofia_glue_profile_rdlock__(const char *file, const char *func, int line, sofia_profile_t *profile);

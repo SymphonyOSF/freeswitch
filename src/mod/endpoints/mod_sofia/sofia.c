@@ -3040,6 +3040,17 @@ void *SWITCH_THREAD_FUNC sofia_profile_thread_run(switch_thread_t *thread, void 
 	mod_sofia_globals.threads++;
 	switch_mutex_unlock(mod_sofia_globals.mutex);
 
+	/* Claimed before binding: an instance that binds first and then finds the name taken, by one still
+	   tearing down or by a concurrent start, would hold the port where nothing can find or stop it. */
+	sofia_set_pflag_locked(profile, PFLAG_STARTING);
+	if (sofia_glue_add_profile(profile->name, profile) != SWITCH_STATUS_SUCCESS) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Profile %s is already in the profile table, still starting or shutting down. Not starting this instance.\n",
+						  profile->name);
+		sofia_profile_start_failure(profile, profile->name);
+		sofia_glue_del_profile(profile);
+		goto end;
+	}
+
 	profile->s_root = su_root_create(NULL);
 	//profile->home = su_home_new(sizeof(*profile->home));
 
@@ -3292,13 +3303,12 @@ void *SWITCH_THREAD_FUNC sofia_profile_thread_run(switch_thread_t *thread, void 
 		switch_event_fire(&s_event);
 	}
 
-	sofia_glue_add_profile(profile->name, profile);
-
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Starting thread for %s\n", profile->name);
 
 	profile->started = switch_epoch_time_now(NULL);
 
 	sofia_set_pflag_locked(profile, PFLAG_RUNNING);
+	sofia_clear_pflag_locked(profile, PFLAG_STARTING);
 	worker_thread = launch_sofia_worker_thread(profile);
 
 	switch_yield(1000000);
@@ -4231,6 +4241,21 @@ switch_status_t config_sofia(sofia_config_t reload, char *profile_name)
 	int profile_found = 0;
 	switch_event_t *params = NULL;
 	sofia_profile_t *profile_already_started = NULL;
+
+	/* sofia_glue_find_profile below skips a profile that is not running, so a new instance would be built and
+	   then give up on finding its name claimed. Refusing here lets `sofia profile <name> start` say so. */
+	if (!zstr(profile_name)) {
+		switch (sofia_glue_profile_transition(profile_name)) {
+		case SOFIA_PROFILE_STARTING:
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Profile [%s] is still starting.\n", profile_name);
+			return SWITCH_STATUS_FALSE;
+		case SOFIA_PROFILE_STOPPING:
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Profile [%s] is still shutting down, start it again once it has stopped.\n", profile_name);
+			return SWITCH_STATUS_FALSE;
+		default:
+			break;
+		}
+	}
 
 	if (!zstr(profile_name) && (profile = sofia_glue_find_profile(profile_name))) {
 		if (reload == SOFIA_CONFIG_RESCAN) {
