@@ -5557,7 +5557,7 @@ void general_event_handler(switch_event_t *event)
 						int rb = 0;
 						uint32_t x = 0;
 						switch_core_hash_this(hi, &var, NULL, &val);
-						if ((profile = (sofia_profile_t *) val) && profile->auto_restart) {
+						if ((profile = (sofia_profile_t *) val) && profile->auto_restart && sofia_test_pflag(profile, PFLAG_RUNNING)) {
 							if (!strcmp(profile->sipip, old_ip4)) {
 								profile->sipip = switch_core_strdup(profile->pool, new_ip4);
 								rb++;
