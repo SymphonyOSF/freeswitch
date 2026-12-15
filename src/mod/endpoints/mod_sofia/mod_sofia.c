@@ -3875,7 +3875,7 @@ SWITCH_STANDARD_API(sofia_contact_function)
 
 			for (hi = switch_core_hash_first(mod_sofia_globals.profile_hash); hi; hi = switch_core_hash_next(&hi)) {
 				switch_core_hash_this(hi, &var, NULL, &val);
-				if ((profile = (sofia_profile_t *) val) && !strcmp((char *)var, profile->name)) {
+				if ((profile = (sofia_profile_t *) val) && !strcmp((char *)var, profile->name) && sofia_test_pflag(profile, PFLAG_RUNNING)) {
 					sofia_glue_profile_rdlock(profile);
 					profiles[i++] = profile;
 					profile = NULL;
@@ -4067,7 +4067,7 @@ SWITCH_STANDARD_API(sofia_presence_data_function)
 
 			for (hi = switch_core_hash_first(mod_sofia_globals.profile_hash); hi; hi = switch_core_hash_next(&hi)) {
 				switch_core_hash_this(hi, &var, NULL, &val);
-				if ((profile = (sofia_profile_t *) val) && !strcmp((char *)var, profile->name)) {
+				if ((profile = (sofia_profile_t *) val) && !strcmp((char *)var, profile->name) && sofia_test_pflag(profile, PFLAG_RUNNING)) {
 					get_presence_data(profile, user, domain, search, stream);
 					profile = NULL;
 				}
@@ -5557,7 +5557,7 @@ void general_event_handler(switch_event_t *event)
 						int rb = 0;
 						uint32_t x = 0;
 						switch_core_hash_this(hi, &var, NULL, &val);
-						if ((profile = (sofia_profile_t *) val) && profile->auto_restart) {
+						if ((profile = (sofia_profile_t *) val) && profile->auto_restart && sofia_test_pflag(profile, PFLAG_RUNNING)) {
 							if (!strcmp(profile->sipip, old_ip4)) {
 								profile->sipip = switch_core_strdup(profile->pool, new_ip4);
 								rb++;

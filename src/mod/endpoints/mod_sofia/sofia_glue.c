@@ -1650,6 +1650,22 @@ sofia_profile_t *sofia_glue_find_profile__(const char *file, const char *func, i
 	return profile;
 }
 
+/* A profile is in the hash from the moment its thread claims the name until its teardown ends, but
+   sofia_glue_find_profile only returns it while it is running. */
+sofia_profile_transition_t sofia_glue_profile_transition(const char *key)
+{
+	sofia_profile_t *profile;
+	sofia_profile_transition_t transition = SOFIA_PROFILE_SETTLED;
+
+	switch_mutex_lock(mod_sofia_globals.hash_mutex);
+	if ((profile = (sofia_profile_t *) switch_core_hash_find(mod_sofia_globals.profile_hash, key)) && !sofia_test_pflag(profile, PFLAG_RUNNING)) {
+		transition = sofia_test_pflag(profile, PFLAG_STARTING) ? SOFIA_PROFILE_STARTING : SOFIA_PROFILE_STOPPING;
+	}
+	switch_mutex_unlock(mod_sofia_globals.hash_mutex);
+
+	return transition;
+}
+
 void sofia_glue_release_profile__(const char *file, const char *func, int line, sofia_profile_t *profile)
 {
 	if (profile) {
